@@ -12,7 +12,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,97 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// ---- Hammer & Pebble input integrity precheck (written for this game, not the kit) ----
+// Before anything is copied or a dossier is built, check the inputs this game actually
+// needs: the page plus every ES module it loads, and the three screenshots the entry
+// ships. A missing module would otherwise surface only as a blank page in the judge's
+// browser, and a bad screenshot only as a dossier refusal after the copy. Each problem
+// is printed with the file and the rule it breaks; any problem stops the run (exit 1)
+// before /output is touched.
+const GAME_MODULES = [
+  'game/index.html',
+  'game/src/main.js',
+  'game/src/config.js',
+  'game/src/physics.js',
+  'game/src/scoring.js',
+  'game/src/ai.js',
+  'game/src/world.js',
+  'game/src/input.js',
+  'game/src/render.js',
+  'game/src/shots.js',
+  'game/src/random.js',
+] as const;
+const GAME_SHOTS = ['screenshots/1-play.png', 'screenshots/2-start.png', 'screenshots/3-end.png'] as const;
+const SHOT_MAX_BYTES = 262144;
+const SHOT_LONG_MAX = 1280;
+const SHOT_SHORT_MIN = 480;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Width and height from a PNG's IHDR chunk, or null when the file is not a PNG. */
+function pngSize(path: string): { width: number; height: number } | null {
+  const fd = openSync(path, 'r');
+  try {
+    const head = Buffer.alloc(33);
+    if (readSync(fd, head, 0, 33, 0) < 33) return null;
+    if (!head.subarray(0, 8).equals(PNG_MAGIC)) return null;
+    if (head.toString('ascii', 12, 16) !== 'IHDR') return null;
+    return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function checkGameInputs(root: string): string[] {
+  const problems: string[] = [];
+  for (const rel of GAME_MODULES) {
+    let size = -1;
+    try {
+      size = lstatSync(join(root, rel)).size;
+    } catch {
+      // Missing: reported below.
+    }
+    if (size < 0) problems.push(`input: ${rel} is missing (the game cannot load without it)`);
+    else if (size === 0) problems.push(`input: ${rel} is empty`);
+  }
+  // The page must load the game's entry module, or the browser shows a blank page.
+  try {
+    const page = readFileSync(join(root, 'game/index.html'), 'utf8');
+    if (!page.includes('./src/main.js')) problems.push('input: game/index.html does not load ./src/main.js');
+  } catch {
+    // Already reported as missing above.
+  }
+  for (const rel of GAME_SHOTS) {
+    const path = join(root, rel);
+    let size = -1;
+    try {
+      size = lstatSync(path).size;
+    } catch {
+      // Missing: reported below.
+    }
+    if (size < 0) {
+      problems.push(`input: ${rel} is missing (the entry ships these 3 screenshots)`);
+      continue;
+    }
+    if (size > SHOT_MAX_BYTES) problems.push(`input cap: ${rel} is ${size.toLocaleString('en-US')} bytes (max ${SHOT_MAX_BYTES.toLocaleString('en-US')})`);
+    const dims = pngSize(path);
+    if (dims === null) {
+      problems.push(`input: ${rel} is not a PNG with an IHDR chunk`);
+      continue;
+    }
+    const long = Math.max(dims.width, dims.height);
+    const short = Math.min(dims.width, dims.height);
+    if (long > SHOT_LONG_MAX) problems.push(`input cap: ${rel} is ${dims.width}x${dims.height} (long side max ${SHOT_LONG_MAX})`);
+    if (short < SHOT_SHORT_MIN) problems.push(`input cap: ${rel} is ${dims.width}x${dims.height} (short side min ${SHOT_SHORT_MIN})`);
+  }
+  return problems;
+}
+
+const inputProblems = checkGameInputs(here);
+if (inputProblems.length > 0) {
+  console.error(['main.ts: input check failed before any file was copied:', ...inputProblems.map((p) => `  ${p}`)].join('\n'));
+  process.exit(1);
+}
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
